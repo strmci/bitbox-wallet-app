@@ -44,6 +44,35 @@
 
 namespace {
 
+QString preferredRootFontSize() {
+    @autoreleasepool {
+        // macOS stores Accessibility > Display > Text size as an undocumented category.
+        // Observed categories and point sizes: https://stackoverflow.com/a/79080498
+        CFStringRef domain = CFSTR("com.apple.universalaccess");
+        CFPreferencesAppSynchronize(domain);
+        NSDictionary* categories = CFBridgingRelease(
+            CFPreferencesCopyAppValue(CFSTR("FontSizeCategory"), domain));
+        NSString* category = [categories isKindOfClass:NSDictionary.class] ? categories[@"global"] : nil;
+        if (![category isKindOfClass:NSString.class]) {
+            return {};
+        }
+        NSDictionary* points = @{
+            @"XXXS": @9, @"XXS": @10, @"XS": @11, @"S": @12, @"M": @13,
+            @"L": @14, @"XL": @15, @"XXL": @16, @"XXXL": @17,
+            @"AX1": @20, @"AX2": @24, @"AX3": @29, @"AX4": @35, @"AX5": @42,
+        };
+        NSNumber* size = points[category];
+        if (!size) {
+            // DEFAULT and unknown categories use the stylesheet's 62.5%.
+            return {};
+        }
+        // Center the scale between S (12pt) and M (13pt). Limit rem-based layout growth
+        // once the default text reaches its 28px cap (16px × 1.75).
+        const double scale = qMin(size.doubleValue / 12.5, 1.75);
+        return QString::number(62.5 * scale) + "%";
+    }
+}
+
 class MacOSWindow : public QObject {
 public:
     explicit MacOSWindow(QWebEngineView* view) : QObject(view), view(view) {
@@ -64,10 +93,10 @@ public:
                 usingBlock:^(NSNotification*) { updateInsets(); }];
         }
         view->installEventFilter(this);
-        insetsScript.setName("macos-window-insets");
-        insetsScript.setInjectionPoint(QWebEngineScript::DocumentReady);
-        insetsScript.setWorldId(QWebEngineScript::ApplicationWorld);
-        insetsScript.setRunsOnSubFrames(false);
+        styleScript.setName("macos-window-style");
+        styleScript.setInjectionPoint(QWebEngineScript::DocumentReady);
+        styleScript.setWorldId(QWebEngineScript::ApplicationWorld);
+        styleScript.setRunsOnSubFrames(false);
         updateInsets();
     }
 
@@ -82,6 +111,12 @@ protected:
         if (event->type() == QEvent::WindowStateChange) {
             // Safe-area insets settle after the window event.
             QTimer::singleShot(0, this, [this]() { updateInsets(); });
+        } else if (event->type() == QEvent::WindowActivate) {
+            const QString fontSize = preferredRootFontSize();
+            if (fontSize != rootFontSize) {
+                rootFontSize = fontSize;
+                updateWindowStyle();
+            }
         }
         return QObject::eventFilter(object, event);
     }
@@ -136,24 +171,30 @@ private:
                 return;
             }
             titlebarHeight = height;
-            const QString source = QString(
-                "if (document.documentElement) {"
-                "document.documentElement.style.setProperty('--window-titlebar-height', '%1px');"
-                "}"
-            ).arg(height);
-
-            QWebEngineScriptCollection& scripts = view->page()->scripts();
-            scripts.remove(insetsScript);
-            insetsScript.setSourceCode(source);
-            scripts.insert(insetsScript);
-            view->page()->runJavaScript(source, QWebEngineScript::ApplicationWorld);
+            updateWindowStyle();
         }
+    }
+
+    void updateWindowStyle() {
+        const QString source = QString(
+            "if (document.documentElement) {"
+            "document.documentElement.style.setProperty('--window-titlebar-height', '%1px');"
+            "document.documentElement.style.fontSize = '%2';"
+            "}"
+        ).arg(titlebarHeight).arg(rootFontSize);
+
+        QWebEngineScriptCollection& scripts = view->page()->scripts();
+        scripts.remove(styleScript);
+        styleScript.setSourceCode(source);
+        scripts.insert(styleScript);
+        view->page()->runJavaScript(source, QWebEngineScript::ApplicationWorld);
     }
 
     QWebEngineView* view;
     NSView* dragArea;
     id resizeObserver;
-    QWebEngineScript insetsScript;
+    QWebEngineScript styleScript;
+    QString rootFontSize = preferredRootFontSize();
     int titlebarHeight = -1;
 };
 
